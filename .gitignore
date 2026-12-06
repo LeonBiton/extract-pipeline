@@ -1,0 +1,14 @@
+# Binaries
+*.exe
+/api
+/worker
+bin/
+
+# Local env and secrets
+.env
+.env.*
+
+# Editors
+.idea/
+.vscode/
+*.swp

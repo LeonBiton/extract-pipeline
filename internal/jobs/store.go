@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// A processing job older than this may be claimed again.
+const claimLease = 5 * time.Minute
 
 var ErrNotFound = errors.New("job not found")
 
@@ -64,4 +68,27 @@ func (s *Store) Get(ctx context.Context, id uuid.UUID) (Job, error) {
 		job.Result = json.RawMessage(result)
 	}
 	return job, nil
+}
+
+func (s *Store) Claim(ctx context.Context, id uuid.UUID) (input string, ok bool, err error) {
+	err = s.pool.QueryRow(ctx, `
+		UPDATE jobs SET status = 'processing', attempts = attempts + 1, updated_at = now()
+		WHERE id = $1 AND (status = 'pending'
+			OR (status = 'processing' AND updated_at < now() - make_interval(secs => $2)))
+		RETURNING input`, id, claimLease.Seconds(),
+	).Scan(&input)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return input, true, nil
+}
+
+func (s *Store) Complete(ctx context.Context, id uuid.UUID, result json.RawMessage) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE jobs SET status = 'done', result = $2, error = NULL, updated_at = now()
+		WHERE id = $1 AND status = 'processing'`, id, result)
+	return err
 }

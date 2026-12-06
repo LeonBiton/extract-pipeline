@@ -1,25 +1,35 @@
 package jobs
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 )
 
-const maxRequestBodyBytes = 1 << 20
+const (
+	maxRequestBodyBytes = 1 << 20
+	publishTimeout      = 5 * time.Second
+)
 
 var errTrailingData = errors.New("unexpected data after JSON object")
 
-type Handler struct {
-	store *Store
+type JobPublisher interface {
+	PublishJob(ctx context.Context, id uuid.UUID) error
 }
 
-func NewHandler(store *Store) http.Handler {
-	h := &Handler{store: store}
+type Handler struct {
+	store     *Store
+	publisher JobPublisher
+}
+
+func NewHandler(store *Store, publisher JobPublisher) http.Handler {
+	h := &Handler{store: store, publisher: publisher}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /jobs", h.createJob)
 	mux.HandleFunc("GET /jobs/{id}", h.getJob)
@@ -79,6 +89,13 @@ func (h *Handler) createJob(w http.ResponseWriter, r *http.Request) {
 	if !created {
 		writeJSON(w, http.StatusOK, ref)
 		return
+	}
+
+	// The job is already saved, so a client disconnect mustn't skip publishing.
+	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), publishTimeout)
+	defer cancel()
+	if err := h.publisher.PublishJob(publishCtx, ref.ID); err != nil {
+		slog.Error("publish job", "id", ref.ID, "err", err)
 	}
 	w.Header().Set("Location", "/jobs/"+ref.ID.String())
 	writeJSON(w, http.StatusCreated, ref)

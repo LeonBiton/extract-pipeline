@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,10 +17,30 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+type fakePublisher struct {
+	mu  sync.Mutex
+	ids []uuid.UUID
+	err error
+}
+
+func (p *fakePublisher) PublishJob(ctx context.Context, id uuid.UUID) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if p.err != nil {
+		return p.err
+	}
+	p.ids = append(p.ids, id)
+	return nil
+}
+
 type testEnv struct {
-	t       *testing.T
-	pool    *pgxpool.Pool
-	handler http.Handler
+	t         *testing.T
+	pool      *pgxpool.Pool
+	publisher *fakePublisher
+	handler   http.Handler
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -38,7 +59,8 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Skipf("postgres not available: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	return &testEnv{t: t, pool: pool, handler: NewHandler(NewStore(pool))}
+	publisher := &fakePublisher{}
+	return &testEnv{t: t, pool: pool, publisher: publisher, handler: NewHandler(NewStore(pool), publisher)}
 }
 
 func (e *testEnv) uniqueText(label string) string {
@@ -98,6 +120,59 @@ func TestDuplicateTextReturnsExistingJob(t *testing.T) {
 	if rec.Header().Get("Location") != "" {
 		t.Error("duplicate response should not set Location")
 	}
+}
+
+func TestOnlyNewJobIsPublished(t *testing.T) {
+	env := newTestEnv(t)
+	text := env.uniqueText("publish")
+
+	_, ref := env.postText(text)
+	env.postText(text)
+
+	if len(env.publisher.ids) != 1 || env.publisher.ids[0] != ref.ID {
+		t.Errorf("published %v, want only %s", env.publisher.ids, ref.ID)
+	}
+}
+
+func TestPublishFailureStillReturnsCreated(t *testing.T) {
+	env := newTestEnv(t)
+	env.publisher.err = errors.New("broker down")
+
+	rec, ref := env.postText(env.uniqueText("fail"))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rec.Code)
+	}
+	if got := env.do(http.MethodGet, "/jobs/"+ref.ID.String(), ""); got.Code != http.StatusOK {
+		t.Errorf("GET status = %d, want 200", got.Code)
+	}
+}
+
+func TestClientDisconnectAfterInsertStillPublishes(t *testing.T) {
+	env := newTestEnv(t)
+	text := env.uniqueText("disconnect")
+	t.Cleanup(func() {
+		env.pool.Exec(context.Background(), `DELETE FROM jobs WHERE input = $1`, text)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handler := NewHandler(NewStore(env.pool), publisherFunc(func(publishCtx context.Context, id uuid.UUID) error {
+		cancel()
+		return env.publisher.PublishJob(publishCtx, id)
+	}))
+
+	body, _ := json.Marshal(createJobRequest{Text: text})
+	req := httptest.NewRequest(http.MethodPost, "/jobs", bytes.NewReader(body)).WithContext(ctx)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	if len(env.publisher.ids) != 1 {
+		t.Errorf("published = %d, want 1", len(env.publisher.ids))
+	}
+}
+
+type publisherFunc func(ctx context.Context, id uuid.UUID) error
+
+func (f publisherFunc) PublishJob(ctx context.Context, id uuid.UUID) error {
+	return f(ctx, id)
 }
 
 func TestNormalizationMatchesTrimmedAndCRLFText(t *testing.T) {
@@ -163,6 +238,10 @@ func TestConcurrentDuplicatesCreateOneJob(t *testing.T) {
 	}
 	if created != 1 {
 		t.Errorf("created = %d, want exactly 1", created)
+	}
+
+	if published := len(env.publisher.ids); published != 1 {
+		t.Errorf("published = %d, want exactly 1", published)
 	}
 
 	var rows int
