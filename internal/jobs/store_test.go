@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"sync"
 	"testing"
@@ -55,7 +56,7 @@ func TestClaim(t *testing.T) {
 			id, input := env.insertJob(tc.status, tc.age)
 			before := env.getJob(id)
 
-			gotInput, ok, err := NewStore(env.pool).Claim(context.Background(), id)
+			gotInput, attempt, ok, err := NewStore(env.pool).Claim(context.Background(), id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -70,8 +71,8 @@ func TestClaim(t *testing.T) {
 				}
 				return
 			}
-			if gotInput != input {
-				t.Errorf("input = %q, want %q", gotInput, input)
+			if gotInput != input || attempt != before.Attempts+1 {
+				t.Errorf("input = %q, attempt = %d; want %q, %d", gotInput, attempt, input, before.Attempts+1)
 			}
 			if after.Status != StatusProcessing || after.Attempts != before.Attempts+1 || !after.UpdatedAt.After(before.UpdatedAt) {
 				t.Errorf("got %+v", after)
@@ -82,7 +83,7 @@ func TestClaim(t *testing.T) {
 
 func TestClaimUnknownJobIsNotAnError(t *testing.T) {
 	env := newTestEnv(t)
-	if _, ok, err := NewStore(env.pool).Claim(context.Background(), uuid.New()); ok || err != nil {
+	if _, _, ok, err := NewStore(env.pool).Claim(context.Background(), uuid.New()); ok || err != nil {
 		t.Errorf("ok = %v, err = %v; want false, nil", ok, err)
 	}
 }
@@ -101,7 +102,7 @@ func TestConcurrentClaimsSucceedOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, ok, err := store.Claim(context.Background(), id)
+			_, _, ok, err := store.Claim(context.Background(), id)
 			if err != nil {
 				t.Errorf("claim %d: %v", i, err)
 			}
@@ -132,8 +133,8 @@ func TestCompleteStoresResultAndClearsError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := NewStore(env.pool).Complete(context.Background(), id, json.RawMessage(`{"echo":"hi"}`)); err != nil {
-		t.Fatal(err)
+	if owned, err := NewStore(env.pool).Complete(context.Background(), id, 0, json.RawMessage(`{"echo":"hi"}`)); err != nil || !owned {
+		t.Fatalf("owned = %v, err = %v", owned, err)
 	}
 
 	job := env.getJob(id)
@@ -153,8 +154,8 @@ func TestCompleteIgnoresJobsNotProcessing(t *testing.T) {
 			id, _ := env.insertJob(status, time.Minute)
 			before := env.getJob(id)
 
-			if err := NewStore(env.pool).Complete(context.Background(), id, json.RawMessage(`{"echo":"hi"}`)); err != nil {
-				t.Fatal(err)
+			if owned, err := NewStore(env.pool).Complete(context.Background(), id, 0, json.RawMessage(`{"echo":"hi"}`)); err != nil || owned {
+				t.Fatalf("owned = %v, err = %v", owned, err)
 			}
 			if after := env.getJob(id); !reflect.DeepEqual(after, before) {
 				t.Errorf("job changed: got %+v, want %+v", after, before)
@@ -180,7 +181,7 @@ func TestClaimRedelivered(t *testing.T) {
 			id, input := env.insertJob(tc.status, time.Minute)
 			before := env.getJob(id)
 
-			gotInput, ok, err := NewStore(env.pool).ClaimRedelivered(context.Background(), id)
+			gotInput, attempt, ok, err := NewStore(env.pool).ClaimRedelivered(context.Background(), id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -195,7 +196,7 @@ func TestClaimRedelivered(t *testing.T) {
 				}
 				return
 			}
-			if gotInput != input || after.Status != StatusProcessing || after.Attempts != before.Attempts+1 {
+			if gotInput != input || attempt != after.Attempts || after.Status != StatusProcessing || after.Attempts != before.Attempts+1 {
 				t.Errorf("input = %q, job = %+v", gotInput, after)
 			}
 		})
@@ -228,5 +229,123 @@ func TestFindStuck(t *testing.T) {
 		if found[id] {
 			t.Errorf("%s job was returned", name)
 		}
+	}
+}
+
+func TestCompleteIsFencedByAttempt(t *testing.T) {
+	env := newTestEnv(t)
+	store := NewStore(env.pool)
+	ctx := context.Background()
+	id, _ := env.insertJob(StatusPending, 0)
+
+	_, zombieAttempt, _, err := store.Claim(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ownerAttempt, ok, err := store.ClaimRedelivered(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("second claim: ok = %v, err = %v", ok, err)
+	}
+	before := env.getJob(id)
+
+	owned, err := store.Complete(ctx, id, zombieAttempt, json.RawMessage(`{"echo":"zombie"}`))
+	if err != nil || owned {
+		t.Fatalf("zombie complete: owned = %v, err = %v", owned, err)
+	}
+	if after := env.getJob(id); !reflect.DeepEqual(after, before) {
+		t.Fatalf("zombie changed the job: got %+v, want %+v", after, before)
+	}
+
+	owned, err = store.Complete(ctx, id, ownerAttempt, json.RawMessage(`{"echo":"owner"}`))
+	if err != nil || !owned {
+		t.Fatalf("owner complete: owned = %v, err = %v", owned, err)
+	}
+	job := env.getJob(id)
+	if job.Status != StatusDone || string(job.Result) != `{"echo": "owner"}` {
+		t.Errorf("got status %q, result %s", job.Status, job.Result)
+	}
+}
+
+// Republishes only this test's jobs, leaving other rows in the shared DB alone.
+func republishOnly(ids ...uuid.UUID) (republish func(context.Context, uuid.UUID) error, calls *[]uuid.UUID) {
+	allowed := map[uuid.UUID]bool{}
+	for _, id := range ids {
+		allowed[id] = true
+	}
+	calls = &[]uuid.UUID{}
+	return func(_ context.Context, id uuid.UUID) error {
+		if !allowed[id] {
+			return errors.New("not owned by this test")
+		}
+		*calls = append(*calls, id)
+		return nil
+	}, calls
+}
+
+func TestReconcileRepublishesAndResetsStuckJobs(t *testing.T) {
+	env := newTestEnv(t)
+	store := NewStore(env.pool)
+	ctx := context.Background()
+	stuckPending, _ := env.insertJob(StatusPending, 3*time.Minute)
+	stuckProcessing, _ := env.insertJob(StatusProcessing, 10*time.Minute)
+	publishFails, _ := env.insertJob(StatusPending, 3*time.Minute)
+	republish, calls := republishOnly(stuckPending, stuckProcessing)
+
+	result, err := store.Reconcile(ctx, 2*time.Minute, 10000, republish)
+	if err != nil || result.Skipped {
+		t.Fatalf("result = %+v, err = %v", result, err)
+	}
+	if len(*calls) != 2 {
+		t.Errorf("republished %v, want both stuck jobs", *calls)
+	}
+
+	ids, err := store.FindStuck(ctx, 2*time.Minute, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[uuid.UUID]bool{}
+	for _, id := range ids {
+		found[id] = true
+	}
+	if found[stuckPending] || found[stuckProcessing] {
+		t.Error("republished job was found again right after")
+	}
+	if !found[publishFails] {
+		t.Error("job whose publish failed should still be stuck")
+	}
+
+	for _, id := range []uuid.UUID{stuckPending, stuckProcessing} {
+		if _, _, ok, err := store.Claim(ctx, id); err != nil || !ok {
+			t.Errorf("republished job %s not claimable: ok = %v, err = %v", id, ok, err)
+		}
+	}
+}
+
+func TestReconcileSkipsWhileAnotherRunHoldsTheLock(t *testing.T) {
+	env := newTestEnv(t)
+	store := NewStore(env.pool)
+	ctx := context.Background()
+	stuck, _ := env.insertJob(StatusPending, 3*time.Minute)
+	republish, calls := republishOnly(stuck)
+
+	other, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, reconcileLockKey); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := store.Reconcile(ctx, 2*time.Minute, 10000, republish)
+	if err != nil || !result.Skipped || len(*calls) != 0 {
+		t.Fatalf("while locked: result = %+v, calls = %d, err = %v", result, len(*calls), err)
+	}
+
+	if err := other.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	result, err = store.Reconcile(ctx, 2*time.Minute, 10000, republish)
+	if err != nil || result.Skipped || len(*calls) != 1 {
+		t.Errorf("after unlock: result = %+v, calls = %d, err = %v", result, len(*calls), err)
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/google/uuid"
+
 	"extract-pipeline/internal/jobs"
 	"extract-pipeline/internal/queue"
 )
@@ -35,26 +37,21 @@ func (r *reconciler) run(ctx context.Context) {
 }
 
 func (r *reconciler) republishStuck(ctx context.Context) {
-	ids, err := r.store.FindStuck(ctx, stuckPendingAge, reconcileBatch)
-	if err != nil {
-		if ctx.Err() == nil {
-			slog.Error("reconciler: find stuck jobs", "err", err)
-		}
-		return
+	result, err := r.store.Reconcile(ctx, stuckPendingAge, reconcileBatch, r.republish)
+	switch {
+	case err != nil && ctx.Err() == nil:
+		slog.Error("reconciler: run failed", "err", err)
+	case result.Skipped:
+		slog.Info("reconciler: another worker is reconciling, skipping")
+	case result.Found > 0:
+		slog.Info("reconciler: republished stuck jobs", "republished", result.Republished, "found", result.Found)
 	}
+}
 
-	republished := 0
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			break
-		}
-		if err := r.publisher.PublishJob(ctx, id); err != nil {
-			slog.Error("reconciler: republish", "job_id", id, "err", err)
-			continue
-		}
-		republished++
+func (r *reconciler) republish(ctx context.Context, id uuid.UUID) error {
+	err := r.publisher.PublishJob(ctx, id)
+	if err != nil {
+		slog.Error("reconciler: republish", "job_id", id, "err", err)
 	}
-	if len(ids) > 0 {
-		slog.Info("reconciler: republished stuck jobs", "republished", republished, "found", len(ids))
-	}
+	return err
 }

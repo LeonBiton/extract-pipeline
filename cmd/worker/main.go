@@ -146,7 +146,7 @@ func (w *worker) handle(ctx context.Context, delivery amqp.Delivery) {
 	if delivery.Redelivered {
 		claim = w.store.ClaimRedelivered
 	}
-	input, ok, err := claim(ctx, id)
+	input, attempt, ok, err := claim(ctx, id)
 	if err != nil {
 		log.Error("claim failed, requeueing", "duration", time.Since(start), "err", err)
 		settle(log, delivery.Nack(false, true))
@@ -158,7 +158,7 @@ func (w *worker) handle(ctx context.Context, delivery amqp.Delivery) {
 		return
 	}
 
-	log = log.With("attempt", w.attempt(ctx, id))
+	log = log.With("attempt", attempt)
 	if delivery.Redelivered {
 		log.Warn("reclaimed redelivered job")
 	} else {
@@ -166,12 +166,18 @@ func (w *worker) handle(ctx context.Context, delivery amqp.Delivery) {
 	}
 
 	result, err := w.work(input)
+	owned := false
 	if err == nil {
-		err = w.store.Complete(ctx, id, result)
+		owned, err = w.store.Complete(ctx, id, attempt, result)
 	}
 	if err != nil {
 		log.Error("complete failed, requeueing", "duration", time.Since(start), "err", err)
 		settle(log, delivery.Nack(false, true))
+		return
+	}
+	if !owned {
+		log.Warn("lost ownership, result discarded", "duration", time.Since(start))
+		settle(log, delivery.Ack(false))
 		return
 	}
 	log.Info("job done", "duration", time.Since(start))
@@ -183,7 +189,7 @@ func (w *worker) work(input string) (json.RawMessage, error) {
 	return json.Marshal(map[string]string{"echo": input})
 }
 
-// Only for logging, so a failed read never fails the job.
+// Only for the skip log, so a failed read is harmless.
 func (w *worker) attempt(ctx context.Context, id uuid.UUID) int {
 	job, err := w.store.Get(ctx, id)
 	if err != nil {
