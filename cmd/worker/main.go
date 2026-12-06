@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -66,6 +67,18 @@ func run() error {
 	if err := queue.Declare(channel, queue.JobsQueue); err != nil {
 		return err
 	}
+
+	// Separate channel: a failed publish must not close the consumer.
+	publishChannel, err := conn.Channel()
+	if err != nil {
+		return fmt.Errorf("open rabbitmq publish channel: %w", err)
+	}
+	defer publishChannel.Close()
+	publisher, err := queue.NewPublisher(publishChannel, queue.JobsQueue)
+	if err != nil {
+		return fmt.Errorf("create publisher: %w", err)
+	}
+
 	if err := channel.Qos(1, 0, false); err != nil {
 		return fmt.Errorf("set prefetch: %w", err)
 	}
@@ -74,8 +87,22 @@ func run() error {
 		return fmt.Errorf("consume: %w", err)
 	}
 
+	store := jobs.NewStore(pool)
+	ctx, cancel := context.WithCancel(ctx)
+
+	var background sync.WaitGroup
+	background.Add(1)
+	go func() {
+		defer background.Done()
+		r := &reconciler{store: store, publisher: publisher}
+		r.run(ctx)
+	}()
+	// Runs before the deferred channel and pool closes.
+	defer background.Wait()
+	defer cancel()
+
 	slog.Info("worker started", "queue", queue.JobsQueue, "work_duration", workDuration)
-	w := &worker{store: jobs.NewStore(pool), workDuration: workDuration}
+	w := &worker{store: store, workDuration: workDuration}
 	return w.consume(ctx, deliveries)
 }
 
@@ -115,7 +142,11 @@ func (w *worker) handle(ctx context.Context, delivery amqp.Delivery) {
 	start := time.Now()
 	log := slog.With("job_id", id)
 
-	input, ok, err := w.store.Claim(ctx, id)
+	claim := w.store.Claim
+	if delivery.Redelivered {
+		claim = w.store.ClaimRedelivered
+	}
+	input, ok, err := claim(ctx, id)
 	if err != nil {
 		log.Error("claim failed, requeueing", "duration", time.Since(start), "err", err)
 		settle(log, delivery.Nack(false, true))
@@ -128,7 +159,11 @@ func (w *worker) handle(ctx context.Context, delivery amqp.Delivery) {
 	}
 
 	log = log.With("attempt", w.attempt(ctx, id))
-	log.Info("job claimed")
+	if delivery.Redelivered {
+		log.Warn("reclaimed redelivered job")
+	} else {
+		log.Info("job claimed")
+	}
 
 	result, err := w.work(input)
 	if err == nil {

@@ -71,12 +71,23 @@ func (s *Store) Get(ctx context.Context, id uuid.UUID) (Job, error) {
 }
 
 func (s *Store) Claim(ctx context.Context, id uuid.UUID) (input string, ok bool, err error) {
-	err = s.pool.QueryRow(ctx, `
+	return s.claim(ctx, `
 		UPDATE jobs SET status = 'processing', attempts = attempts + 1, updated_at = now()
 		WHERE id = $1 AND (status = 'pending'
 			OR (status = 'processing' AND updated_at < now() - make_interval(secs => $2)))
-		RETURNING input`, id, claimLease.Seconds(),
-	).Scan(&input)
+		RETURNING input`, id, claimLease.Seconds())
+}
+
+// ClaimRedelivered ignores the lease: the previous holder dropped the message.
+func (s *Store) ClaimRedelivered(ctx context.Context, id uuid.UUID) (input string, ok bool, err error) {
+	return s.claim(ctx, `
+		UPDATE jobs SET status = 'processing', attempts = attempts + 1, updated_at = now()
+		WHERE id = $1 AND status IN ('pending', 'processing')
+		RETURNING input`, id)
+}
+
+func (s *Store) claim(ctx context.Context, query string, args ...any) (input string, ok bool, err error) {
+	err = s.pool.QueryRow(ctx, query, args...).Scan(&input)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
 	}
@@ -91,4 +102,18 @@ func (s *Store) Complete(ctx context.Context, id uuid.UUID, result json.RawMessa
 		UPDATE jobs SET status = 'done', result = $2, error = NULL, updated_at = now()
 		WHERE id = $1 AND status = 'processing'`, id, result)
 	return err
+}
+
+// FindStuck returns jobs that should already have been picked up, oldest first.
+func (s *Store) FindStuck(ctx context.Context, pendingAge time.Duration, limit int) ([]uuid.UUID, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id FROM jobs
+		WHERE (status = 'pending' AND updated_at < now() - make_interval(secs => $1))
+		   OR (status = 'processing' AND updated_at < now() - make_interval(secs => $2))
+		ORDER BY updated_at
+		LIMIT $3`, pendingAge.Seconds(), claimLease.Seconds(), limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }

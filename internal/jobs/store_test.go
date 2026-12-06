@@ -162,3 +162,71 @@ func TestCompleteIgnoresJobsNotProcessing(t *testing.T) {
 		})
 	}
 }
+
+func TestClaimRedelivered(t *testing.T) {
+	cases := []struct {
+		name   string
+		status Status
+		wantOK bool
+	}{
+		{"pending", StatusPending, true},
+		{"processing with valid lease", StatusProcessing, true},
+		{"done", StatusDone, false},
+		{"failed", StatusFailed, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			id, input := env.insertJob(tc.status, time.Minute)
+			before := env.getJob(id)
+
+			gotInput, ok, err := NewStore(env.pool).ClaimRedelivered(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
+			}
+
+			after := env.getJob(id)
+			if !tc.wantOK {
+				if !reflect.DeepEqual(after, before) {
+					t.Errorf("job changed: got %+v, want %+v", after, before)
+				}
+				return
+			}
+			if gotInput != input || after.Status != StatusProcessing || after.Attempts != before.Attempts+1 {
+				t.Errorf("input = %q, job = %+v", gotInput, after)
+			}
+		})
+	}
+}
+
+func TestFindStuck(t *testing.T) {
+	env := newTestEnv(t)
+	stuckPending, _ := env.insertJob(StatusPending, 3*time.Minute)
+	stuckProcessing, _ := env.insertJob(StatusProcessing, 10*time.Minute)
+	healthy := map[string]uuid.UUID{}
+	healthy["fresh pending"], _ = env.insertJob(StatusPending, time.Minute)
+	healthy["processing within lease"], _ = env.insertJob(StatusProcessing, 4*time.Minute)
+	healthy["old done"], _ = env.insertJob(StatusDone, time.Hour)
+	healthy["old failed"], _ = env.insertJob(StatusFailed, time.Hour)
+
+	ids, err := NewStore(env.pool).FindStuck(context.Background(), 2*time.Minute, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	found := map[uuid.UUID]bool{}
+	for _, id := range ids {
+		found[id] = true
+	}
+	if !found[stuckPending] || !found[stuckProcessing] {
+		t.Errorf("stuck pending found = %v, stuck processing found = %v", found[stuckPending], found[stuckProcessing])
+	}
+	for name, id := range healthy {
+		if found[id] {
+			t.Errorf("%s job was returned", name)
+		}
+	}
+}
