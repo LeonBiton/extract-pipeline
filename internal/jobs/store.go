@@ -100,9 +100,28 @@ func (s *Store) claim(ctx context.Context, query string, args ...any) (input str
 
 // Complete writes only if attempt still owns the job; owned reports that.
 func (s *Store) Complete(ctx context.Context, id uuid.UUID, attempt int, result json.RawMessage) (owned bool, err error) {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE jobs SET status = 'done', result = $2, error = NULL, updated_at = now()
-		WHERE id = $1 AND status = 'processing' AND attempts = $3`, id, result, attempt)
+	return s.fencedUpdate(ctx, `
+		UPDATE jobs SET status = 'done', result = $3, error = NULL, updated_at = now()
+		WHERE id = $1 AND status = 'processing' AND attempts = $2`, id, attempt, result)
+}
+
+// Retry hands the job back as 'pending' for a later attempt; fenced like Complete.
+func (s *Store) Retry(ctx context.Context, id uuid.UUID, attempt int, errMsg string) (owned bool, err error) {
+	return s.fencedUpdate(ctx, `
+		UPDATE jobs SET status = 'pending', error = $3, updated_at = now()
+		WHERE id = $1 AND status = 'processing' AND attempts = $2`, id, attempt, errMsg)
+}
+
+// Fail marks the job 'failed' for good; fenced like Complete.
+func (s *Store) Fail(ctx context.Context, id uuid.UUID, attempt int, errMsg string) (owned bool, err error) {
+	return s.fencedUpdate(ctx, `
+		UPDATE jobs SET status = 'failed', error = $3, updated_at = now()
+		WHERE id = $1 AND status = 'processing' AND attempts = $2`, id, attempt, errMsg)
+}
+
+// Queries must match id = $1 and attempts = $2.
+func (s *Store) fencedUpdate(ctx context.Context, query string, id uuid.UUID, attempt int, value any) (owned bool, err error) {
+	tag, err := s.pool.Exec(ctx, query, id, attempt, value)
 	if err != nil {
 		return false, err
 	}

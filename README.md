@@ -26,10 +26,14 @@ The end goal is LLM-based extraction (free text in, validated structured JSON ou
 | Strict input | Body size cap (413), unknown fields and trailing data rejected (400) |
 | Reliable publish | Durable queue, persistent messages, publisher confirms; the confirm is awaited outside the channel lock so slow broker acks don't serialize requests |
 | Worker | Manual ack, prefetch 1, ack only after the result is saved |
-| Idempotent processing | Jobs are claimed with a conditional `UPDATE` (compare-and-swap in SQL); duplicates are acked and skipped; a crashed worker's job can be re-claimed after a lease timeout |
-| Guarded completion | A job is marked `done` only if it is still `processing` |
+| Idempotent processing | Jobs are claimed with a conditional `UPDATE` (compare-and-swap in SQL); duplicates are acked and skipped; a redelivered message (previous holder died) reclaims immediately, otherwise after a 5-minute lease |
+| Fencing token | Each claim increments `attempts` and returns it; `Complete`, `Retry` and `Fail` only write if that number still matches, so a zombie worker can't overwrite the current owner |
+| Retries with backoff and jitter | Temporary errors go to delay queues (5s, 30s, 2m tiers, each with 80/100/120% TTL variants picked at random) that dead-letter back into `jobs` |
+| Max attempts and dead-letter queue | Permanent errors, or the 5th failed attempt, mark the job `failed` and publish its id to `jobs.dlq`; unparseable messages go there too |
+| Infrastructure errors | A database error during claim or completion sends the message to the shortest retry tier instead of requeueing in a hot loop |
+| Reconciler | Every minute, republishes jobs stuck in `pending` or past their lease; a Postgres advisory lock lets only one worker process run it |
 | Graceful shutdown | Worker stops taking messages on SIGINT/SIGTERM and finishes the current job |
-| Tests | Integration tests against real Postgres and RabbitMQ, including concurrent duplicate creates and concurrent claims |
+| Tests | Integration tests against real Postgres and RabbitMQ, including concurrent duplicate creates and claims, fencing, the reconciler lock, and a full retry-to-dead-letter run on millisecond retry tiers |
 
 ## Run it
 
@@ -46,7 +50,7 @@ curl -i -X POST localhost:8080/jobs -H "Content-Type: application/json" -d '{"te
 curl localhost:8080/jobs/<id>
 ```
 
-The job moves `pending` → `processing` → `done`. The RabbitMQ UI is at http://localhost:15672 (guest/guest).
+The job moves `pending` → `processing` → `done`. Put `#fail` in the text to see retries (it ends `failed` after 5 attempts) or `#poison` for a permanent failure. The RabbitMQ UI is at http://localhost:15672 (guest/guest).
 
 Tests (need the Docker services running): `go test ./...`
 
@@ -55,13 +59,19 @@ Configuration: `DATABASE_URL`, `RABBITMQ_URL`, `ADDR`, `WORK_DURATION`.
 ## Design decisions
 
 - **At-least-once + idempotency instead of exactly-once.** Duplicates can come from confirm timeouts, redeliveries and republishing. Both the create path and the worker are idempotent, so duplicates are harmless.
-- **201 even if publishing fails.** The job is already committed; the client gets its id. The job stays `pending` until it is republished (see roadmap: reconciler).
+- **201 even if publishing fails.** The job is already committed; the client gets its id, and the reconciler republishes it.
+- **Delay queues instead of sleeping in the worker.** A retry costs no worker time, survives a worker restart, and keeps per-queue TTL so messages expire in order (RabbitMQ only expires messages at the head of a queue).
+- **Postgres decides, RabbitMQ only nudges.** Every state change is a fenced `UPDATE`; a message is just a reminder to look at a job, so losing or duplicating one is recoverable.
 - **Unique constraint in the database, not a check in code.** Several API instances can run at once; only the database can coordinate them.
 
 ## Roadmap
 
 - [ ] LLM extraction: schema-constrained output, validation, retry with feedback, normalization, content-hash cache
-- [ ] Retries with exponential backoff and jitter, dead-letter queue, circuit breaker around the LLM
-- [ ] Reconciler that republishes jobs stuck in `pending`, and RabbitMQ reconnect
+- [x] Reconciler that republishes stuck jobs, with a single-runner advisory lock
+- [x] Fencing tokens so zombie workers can't overwrite results
+- [x] Retries with backoff and jitter, max attempts, dead-letter queue
+- [ ] Endpoint or CLI to inspect and replay `jobs.dlq`
+- [ ] Circuit breaker around the LLM
+- [ ] RabbitMQ reconnect (today the worker exits and must be restarted)
 - [ ] SQS implementation behind a queue interface
 - [ ] Prometheus metrics and a load test

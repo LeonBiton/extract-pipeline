@@ -32,22 +32,27 @@ func NewPublisher(channel *amqp.Channel, queueName string) (*Publisher, error) {
 }
 
 func (p *Publisher) PublishJob(ctx context.Context, id uuid.UUID) error {
-	confirmation, err := p.send(ctx, id)
+	return p.Publish(ctx, p.queueName, []byte(id.String()))
+}
+
+// Publish sends body to queueName and waits for the broker's confirm.
+func (p *Publisher) Publish(ctx context.Context, queueName string, body []byte) error {
+	confirmation, err := p.send(ctx, queueName, body)
 	if err != nil {
 		return err
 	}
 	return waitForConfirm(ctx, confirmation)
 }
 
-func (p *Publisher) send(ctx context.Context, id uuid.UUID) (*amqp.DeferredConfirmation, error) {
+func (p *Publisher) send(ctx context.Context, queueName string, body []byte) (*amqp.DeferredConfirmation, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	// ctx is checked only before publishing; cannot interrupt in-flight I/O.
-	return p.channel.PublishWithDeferredConfirmWithContext(ctx, "", p.queueName, false, false, amqp.Publishing{
+	return p.channel.PublishWithDeferredConfirmWithContext(ctx, "", queueName, false, false, amqp.Publishing{
 		DeliveryMode: amqp.Persistent,
 		ContentType:  "text/plain",
-		Body:         []byte(id.String()),
+		Body:         body,
 	})
 }
 

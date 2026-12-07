@@ -13,13 +13,18 @@ import (
 
 const (
 	reconcileInterval = time.Minute
-	stuckPendingAge   = 2 * time.Minute
 	reconcileBatch    = 1000
 )
 
+// A job waiting in a retry queue is 'pending' but not stuck.
+func stuckPendingAge(topology queue.Topology) time.Duration {
+	return topology.MaxRetryDelay() + time.Minute
+}
+
 type reconciler struct {
-	store     *jobs.Store
-	publisher *queue.Publisher
+	store      *jobs.Store
+	publisher  *queue.Publisher
+	pendingAge time.Duration
 }
 
 func (r *reconciler) run(ctx context.Context) {
@@ -37,7 +42,7 @@ func (r *reconciler) run(ctx context.Context) {
 }
 
 func (r *reconciler) republishStuck(ctx context.Context) {
-	result, err := r.store.Reconcile(ctx, stuckPendingAge, reconcileBatch, r.republish)
+	result, err := r.store.Reconcile(ctx, r.pendingAge, reconcileBatch, r.republish)
 	switch {
 	case err != nil && ctx.Err() == nil:
 		slog.Error("reconciler: run failed", "err", err)

@@ -349,3 +349,49 @@ func TestReconcileSkipsWhileAnotherRunHoldsTheLock(t *testing.T) {
 		t.Errorf("after unlock: result = %+v, calls = %d, err = %v", result, len(*calls), err)
 	}
 }
+
+func TestRetryAndFailAreFenced(t *testing.T) {
+	cases := []struct {
+		name       string
+		update     func(s *Store, ctx context.Context, id uuid.UUID, attempt int, errMsg string) (bool, error)
+		wantStatus Status
+	}{
+		{"retry", (*Store).Retry, StatusPending},
+		{"fail", (*Store).Fail, StatusFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			store := NewStore(env.pool)
+			ctx := context.Background()
+			id, _ := env.insertJob(StatusPending, 0)
+
+			_, oldTicket, _, err := store.Claim(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, currentTicket, _, err := store.ClaimRedelivered(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := env.getJob(id)
+
+			owned, err := tc.update(store, ctx, id, oldTicket, "zombie error")
+			if err != nil || owned {
+				t.Fatalf("old ticket: owned = %v, err = %v", owned, err)
+			}
+			if after := env.getJob(id); !reflect.DeepEqual(after, before) {
+				t.Fatalf("old ticket changed the job: got %+v, want %+v", after, before)
+			}
+
+			owned, err = tc.update(store, ctx, id, currentTicket, "real error")
+			if err != nil || !owned {
+				t.Fatalf("current ticket: owned = %v, err = %v", owned, err)
+			}
+			job := env.getJob(id)
+			if job.Status != tc.wantStatus || job.Error == nil || *job.Error != "real error" || job.Attempts != currentTicket {
+				t.Errorf("got %+v", job)
+			}
+		})
+	}
+}
