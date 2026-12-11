@@ -32,6 +32,8 @@ The end goal is LLM-based extraction (free text in, validated structured JSON ou
 | Max attempts and dead-letter queue | Permanent errors, or the 5th failed attempt, mark the job `failed` and publish its id to `jobs.dlq`; unparseable messages go there too |
 | Infrastructure errors | A database error during claim or completion sends the message to the shortest retry tier instead of requeueing in a hot loop |
 | Reconciler | Every minute, republishes jobs stuck in `pending` or past their lease; a Postgres advisory lock lets only one worker process run it |
+| RabbitMQ reconnect (API) | The API watches the connection and channel and redials with exponential backoff and full jitter (500ms to 30s), then redeclares the queue and re-enables confirms. While disconnected, publishing fails immediately and the request still gets 201 |
+| Startup retry (worker) | The worker waits up to 2 minutes for Postgres and RabbitMQ at startup instead of exiting |
 | Graceful shutdown | Worker stops taking messages on SIGINT/SIGTERM and finishes the current job |
 | Tests | Integration tests against real Postgres and RabbitMQ, including concurrent duplicate creates and claims, fencing, the reconciler lock, and a full retry-to-dead-letter run on millisecond retry tiers |
 
@@ -56,12 +58,37 @@ Tests (need the Docker services running): `go test ./...`
 
 Configuration: `DATABASE_URL`, `RABBITMQ_URL`, `ADDR`, `WORK_DURATION`.
 
+## Failure handling
+
+| What fails | What happens |
+| --- | --- |
+| RabbitMQ down or restarting, API side | The API keeps serving. `POST /jobs` saves the job and returns 201; the publish fails fast and is logged. The API reconnects in the background, and the reconciler republishes jobs created meanwhile |
+| RabbitMQ down, worker side | The worker notices within a few heartbeats (5s), exits with an error, and must be restarted by a supervisor (see below). Unacked messages go back to the queue; their jobs are reclaimed on redelivery |
+| Postgres or RabbitMQ not ready at worker startup | The worker retries with backoff for up to 2 minutes, then exits |
+| Postgres error while processing | The message goes to the shortest retry tier; the attempt isn't counted |
+| Worker crashes mid-job | The message is redelivered and reclaimed at once; if it was lost, the reconciler republishes the job after the 5-minute lease |
+
+### Running the worker under a supervisor
+
+The worker deliberately exits when it loses RabbitMQ: a fresh process is simpler and safer than rebuilding consumers in place. Run it under anything that restarts it, for example in Docker Compose:
+
+```yaml
+  worker:
+    build: .
+    command: /app/worker
+    restart: unless-stopped
+    depends_on: [postgres, rabbitmq]
+```
+
+or `Restart=always` in systemd, or a Kubernetes Deployment. `depends_on` only orders startup; the worker's own startup retry covers dependencies that are still booting.
+
 ## Design decisions
 
 - **At-least-once + idempotency instead of exactly-once.** Duplicates can come from confirm timeouts, redeliveries and republishing. Both the create path and the worker are idempotent, so duplicates are harmless.
 - **201 even if publishing fails.** The job is already committed; the client gets its id, and the reconciler republishes it.
 - **Delay queues instead of sleeping in the worker.** A retry costs no worker time, survives a worker restart, and keeps per-queue TTL so messages expire in order (RabbitMQ only expires messages at the head of a queue).
 - **Postgres decides, RabbitMQ only nudges.** Every state change is a fenced `UPDATE`; a message is just a reminder to look at a job, so losing or duplicating one is recoverable.
+- **Reconnect in the API, let it crash in the worker.** The API must stay up for clients, and a missed publish is recovered by the reconciler. The worker has consumers and in-flight acks bound to the old channel; restarting the process is the simplest correct recovery.
 - **Unique constraint in the database, not a check in code.** Several API instances can run at once; only the database can coordinate them.
 
 ## Roadmap
@@ -72,6 +99,7 @@ Configuration: `DATABASE_URL`, `RABBITMQ_URL`, `ADDR`, `WORK_DURATION`.
 - [x] Retries with backoff and jitter, max attempts, dead-letter queue
 - [ ] Endpoint or CLI to inspect and replay `jobs.dlq`
 - [ ] Circuit breaker around the LLM
-- [ ] RabbitMQ reconnect (today the worker exits and must be restarted)
+- [x] RabbitMQ reconnect in the API; worker restarts under a supervisor and retries dependencies at startup
+- [ ] Postgres outage handling in the API (today requests fail with 500 until it's back)
 - [ ] SQS implementation behind a queue interface
 - [ ] Prometheus metrics and a load test

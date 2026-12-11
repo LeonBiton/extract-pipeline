@@ -44,13 +44,20 @@ func run() error {
 		return fmt.Errorf("create postgres pool: %w", err)
 	}
 	defer pool.Close()
-	if err := pool.Ping(ctx); err != nil {
-		return fmt.Errorf("connect to postgres: %w", err)
-	}
 
-	conn, err := amqp.Dial(config.RabbitMQURL())
+	// Dependencies may still be starting; one budget covers both.
+	startupCtx, cancelStartup := context.WithTimeout(ctx, startupTimeout)
+	defer cancelStartup()
+	if err := waitFor(startupCtx, "postgres", pool.Ping); err != nil {
+		return err
+	}
+	var conn *amqp.Connection
+	err = waitFor(startupCtx, "rabbitmq", func(context.Context) (dialErr error) {
+		conn, dialErr = queue.Dial(config.RabbitMQURL())
+		return dialErr
+	})
 	if err != nil {
-		return fmt.Errorf("connect to rabbitmq: %w", err)
+		return err
 	}
 	defer conn.Close()
 

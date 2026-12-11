@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	amqp "github.com/rabbitmq/amqp091-go"
 
 	"extract-pipeline/internal/config"
 	"extract-pipeline/internal/jobs"
@@ -39,22 +37,8 @@ func run() error {
 		return err
 	}
 
-	conn, err := amqp.Dial(config.RabbitMQURL())
-	if err != nil {
-		return fmt.Errorf("connect to rabbitmq: %w", err)
-	}
-	defer conn.Close()
-
-	channel, err := conn.Channel()
-	if err != nil {
-		return fmt.Errorf("open rabbitmq channel: %w", err)
-	}
-	defer channel.Close()
-
-	publisher, err := queue.NewPublisher(channel, queue.JobsQueue)
-	if err != nil {
-		return fmt.Errorf("create publisher: %w", err)
-	}
+	publisher := queue.NewReconnectingPublisher(config.RabbitMQURL(), queue.JobsQueue)
+	defer publisher.Close()
 
 	server := &http.Server{
 		Addr:              config.EnvOrDefault("ADDR", ":8080"),
